@@ -987,6 +987,19 @@ class Engine:
                     nested.add(instance)
         return nested
 
+    _DYNAMIC_PLACEHOLDER_RE = re.compile(r'\$\{?|%[sdirfxX%]|\{[^{}]*\}')
+
+    @classmethod
+    def _is_dynamic_value(cls, value: str) -> bool:
+        """True if `value` is a shell/Python placeholder, not a literal.
+
+        Covers shell variables (`$PKG`, `${PKG}`), Python %-formatting
+        (`%s`, `%d`, ...) and f-string/`.format()` braces (`{activity}`).
+        Those are resolved only at runtime, so a static text scan cannot
+        verify them against the analyzed evidence and must not fail them.
+        """
+        return bool(cls._DYNAMIC_PLACEHOLDER_RE.search(value))
+
     @classmethod
     def _validate_poc_artifact(cls, poc_content: str, extension: str,
                                rule_name: str, file_path: str,
@@ -1004,17 +1017,30 @@ class Engine:
 
         # Parse IPC flags only from actual `am` commands. Looking for `-a`/`-n`
         # across an entire shell script would misread ordinary grep/test/curl flags.
+        # Truncate each matching line at the first `|`: anything piped from the
+        # `am` call's output (e.g. `| head -n 1`) is a different command whose
+        # flags must not be read as the Intent's `-n`/`-a`/extras. This also
+        # keeps a line that only *mentions* "am start" in a log/echo string
+        # (no real invocation) from contributing any flags at all.
         normalized_poc = re.sub(r"\\\s*\n\s*", " ", poc_content)
-        ipc_commands = "\n".join(
-            line for line in normalized_poc.splitlines()
-            if re.search(r"\bam\s+(?:start|broadcast|startservice|start-foreground-service)\b", line)
-        )
+        _am_cmd_re = re.compile(r"\bam\s+(?:start|broadcast|startservice|start-foreground-service)\b")
+        ipc_segments = []
+        for line in normalized_poc.splitlines():
+            match = _am_cmd_re.search(line)
+            if not match:
+                continue
+            segment = line[match.start():]
+            pipe_idx = segment.find("|")
+            if pipe_idx != -1:
+                segment = segment[:pipe_idx]
+            ipc_segments.append(segment)
+        ipc_commands = "\n".join(ipc_segments)
 
         # Literal components/actions can be checked against the exact analyzed
         # source/manifest. Shell variables and computed values remain warnings.
         components = re.findall(r"(?:^|\s)-n\s+['\"]?([^\s'\"]+)", ipc_commands)
         for component in components:
-            if "$" in component or "${" in component:
+            if cls._is_dynamic_value(component):
                 checks.append({"name": "component_provenance", "status": "warning",
                                "detail": f"dynamic component not statically verified: {component}"})
                 continue
@@ -1046,7 +1072,7 @@ class Engine:
 
         actions = re.findall(r"(?:^|\s)-a\s+['\"]?([^\s'\"]+)", ipc_commands)
         for action in actions:
-            if "$" in action:
+            if cls._is_dynamic_value(action):
                 checks.append({"name": "action_provenance", "status": "warning",
                                "detail": f"dynamic action not statically verified: {action}"})
             elif action in evidence:
@@ -1070,7 +1096,7 @@ class Engine:
             r"\s+['\"]?([^\s'\"]+)", ipc_commands
         )
         for flag, key in extras:
-            if "$" in key:
+            if cls._is_dynamic_value(key):
                 checks.append({"name": "extra_provenance", "status": "warning",
                                "detail": f"dynamic extra key not statically verified: {key}"})
                 continue
